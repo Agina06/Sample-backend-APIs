@@ -1,0 +1,415 @@
+using Google.Cloud.Firestore;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using System;
+using System.Linq;
+using System.Security.Claims;
+using System.Text;
+using System.Threading.Tasks;
+using LoginApp.Models;
+using LoginApp.Services;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.AspNetCore.Identity.Data;
+using System.Configuration;
+
+namespace LoginApp.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    public class AccountController : ControllerBase
+    {
+        private readonly FirestoreDb _firestoreDb;
+        private readonly IPasswordHasher<User> _passwordHasher;
+        private readonly UserService _userService;
+        private readonly ILogger<AccountController> _logger;
+        private readonly IConfiguration _configuration;
+
+        public AccountController(IPasswordHasher<User> passwordHasher, UserService userService, ILogger<AccountController> logger, IConfiguration configuration)
+        {
+            _firestoreDb = FirestoreDb.Create(configuration["Firestore:ProjectId"]);
+            _passwordHasher = passwordHasher;
+            _userService = userService;
+            _logger = logger;
+            _configuration = configuration;
+        }
+
+        [AllowAnonymous]
+        [HttpPost("Login")]
+        public async Task<IActionResult> Login([FromBody] LoginRequest request)
+        {
+            _logger.LogInformation("Login request received for email: {Email}", request.Email);
+
+            var userQuery = _firestoreDb.Collection("Users").WhereEqualTo("Email", request.Email);
+            var userSnapshot = await userQuery.GetSnapshotAsync();
+            var userDoc = userSnapshot.Documents.FirstOrDefault();
+
+            if (userDoc == null)
+            {
+                _logger.LogWarning("Login failed for email: {Email} - User not found", request.Email);
+                return Unauthorized(new { message = "Invalid credentials." });
+            }
+
+            var user = userDoc.ConvertTo<User>();
+            user.DocumentId = userDoc.Id;
+
+            bool isValidUser = false;
+            bool isFirstLogin = user.IsFirstLogin;
+
+            if (isFirstLogin)
+            {
+                if (user.Role == "Admin" && request.Email == user.Email && request.Password == user.Pwd)
+                {
+                    isValidUser = true;
+                }
+                else if ((user.Role == "ContentManager" || user.Role == "Trainee") &&
+                         request.Password == user.OTP && request.Email == user.Email && user.OTPExpiration >= DateTime.UtcNow)
+                {
+                    isValidUser = true;
+                }
+
+                if (!isValidUser)
+                {
+                    _logger.LogWarning("First login failed for {Role} email: {Email} - Invalid credentials", user.Role, request.Email);
+                    return Unauthorized(new { message = "Invalid credentials." });
+                }
+            }
+            else
+            {
+                if (_passwordHasher.VerifyHashedPassword(user, user.Pwd, request.Password) == PasswordVerificationResult.Failed)
+                {
+                    _logger.LogWarning("Subsequent login failed for email: {Email} - Invalid password", request.Email);
+                    return Unauthorized(new { message = "Invalid credentials." });
+                }
+                isValidUser = true;
+            }
+
+            if (isValidUser)
+            {
+                var tokenString = GenerateJwtToken(user);
+                _logger.LogInformation("Login success for email: {Email}", request.Email);
+
+                return Ok(new { message = "Login successful.", token = tokenString, isFirstLogin = isFirstLogin, role = user.Role });
+            }
+
+            return Unauthorized(new { message = "Invalid credentials." });
+        }
+
+        private string GenerateJwtToken(User user)
+        {
+            var jwtKey = _configuration["Jwt:Key"];
+            if (string.IsNullOrEmpty(jwtKey))
+            {
+                _logger.LogError("JWT Key is not configured.");
+                throw new Exception("JWT Key is not configured.");
+            }
+
+            _logger.LogDebug("JWT Key for token generation: {Key}", jwtKey);
+
+            var tokenHandler = new JsonWebTokenHandler();
+            var key = Encoding.ASCII.GetBytes(jwtKey);
+            var signingKey = new SymmetricSecurityKey(key);
+            var signingCredentials = new SigningCredentials(signingKey, SecurityAlgorithms.HmacSha256);
+
+            var audiences = _configuration.GetSection("Jwt:Audiences").Get<List<string>>();
+
+            var claims = new List<Claim>
+    {
+        new Claim(ClaimTypes.Name, user.Email),
+        new Claim(ClaimTypes.Role, user.Role),
+        new Claim(ClaimTypes.NameIdentifier, user.DocumentId) // Use document ID as the user's identifier
+    };
+
+            // Add each audience as a claim
+            claims.AddRange(audiences.Select(audience => new Claim(JwtRegisteredClaimNames.Aud, audience)));
+
+            var tokenDescriptor = new SecurityTokenDescriptor
+            {
+                Subject = new ClaimsIdentity(claims),
+                Expires = DateTime.UtcNow.AddHours(12),
+                SigningCredentials = signingCredentials,
+                Issuer = _configuration["Jwt:Issuer"]
+            };
+
+            var tokenString = tokenHandler.CreateToken(tokenDescriptor);
+
+            _logger.LogDebug("Generated JWT Token: {Token}", tokenString);
+            return tokenString;
+        }
+
+
+
+
+        [AllowAnonymous]
+        [HttpPost("ResetPassword")]
+        public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest request)
+        {
+            _logger.LogInformation("Reset password request received for email: {Email}", request.Email);
+
+            var userQuery = _firestoreDb.Collection("Users").WhereEqualTo("Email", request.Email);
+            var userSnapshot = await userQuery.GetSnapshotAsync();
+            var userDoc = userSnapshot.Documents.FirstOrDefault();
+
+            if (userDoc == null)
+            {
+                _logger.LogWarning("Reset password failed for email: {Email} - User not found", request.Email);
+                return NotFound(new { message = "User not found." });
+            }
+
+            var user = userDoc.ConvertTo<User>();
+
+            if (request.NewPassword != request.ConfirmPassword)
+            {
+                _logger.LogWarning("Reset password failed for email: {Email} - Passwords do not match", request.Email);
+                return BadRequest(new { message = "Passwords do not match." });
+            }
+
+            user.Pwd = _passwordHasher.HashPassword(user, request.NewPassword);
+            user.IsFirstLogin = false;
+
+            await _firestoreDb.Collection("Users").Document(userDoc.Id).SetAsync(user);
+
+            _logger.LogInformation("Reset password success for email: {Email}", request.Email);
+            return Ok(new { message = "Password reset successful." });
+        }
+
+        [AllowAnonymous]
+        [HttpPost("SignUp")]
+        public async Task<IActionResult> SignUp([FromBody] SignUpRequest request)
+        {
+            _logger.LogInformation("Sign up request received for email: {Email}", request.Email);
+
+            if (request.Password != request.ConfirmPassword)
+            {
+                _logger.LogWarning("Sign up failed for email: {Email} - Passwords do not match", request.Email);
+                return BadRequest(new { message = "Passwords do not match." });
+            }
+
+            // Verify email before processing further
+            if (!await _userService.VerifyEmailAsync(request.Email))
+            {
+                _logger.LogWarning("Sign up failed for email: {Email} - Email verification failed", request.Email);
+                return BadRequest(new { message = "Email verification failed. Please provide a valid email." });
+            }
+
+            var userQuery = _firestoreDb.Collection("Users").WhereEqualTo("Email", request.Email);
+            var userSnapshot = await userQuery.GetSnapshotAsync();
+            var userDoc = userSnapshot.Documents.FirstOrDefault();
+
+            if (userDoc != null)
+            {
+                _logger.LogWarning("Sign up failed for email: {Email} - Email already registered", request.Email);
+                return BadRequest(new { message = "Email already registered." });
+            }
+
+            var user = new User
+            {
+                FirstName = request.FirstName,
+                LastName = request.LastName,
+                Email = request.Email,
+                Role = "Guest",
+                IsFirstLogin = false, // Assuming all newly registered users are not required to reset password
+                HasAccess = true,
+                OTP = ""
+            };
+
+            user.Pwd = _passwordHasher.HashPassword(user, request.Password);
+
+            var docRef = await _firestoreDb.Collection("Users").AddAsync(user);
+            user.DocumentId = docRef.Id; // Set the DocumentId for JWT token generation
+
+            // Update the user document with the DocumentId field
+            await _firestoreDb.Collection("Users").Document(docRef.Id).SetAsync(user, SetOptions.MergeAll);
+
+            // Generate JWT token
+            var tokenString = GenerateJwtToken(user);
+
+            _logger.LogInformation("Sign up success for email: {Email}", request.Email);
+
+            // Return token in the response
+            return Ok(new { message = "Sign-up successful.", token = tokenString });
+        }
+
+
+        [Authorize]
+        [HttpGet("ProtectedEndpoint")]
+        [Authorize(Roles = "Admin")]
+        public IActionResult ProtectedEndpoint()
+        {
+            var token = HttpContext.Request.Headers["Authorization"].ToString().Split(" ").Last();
+            _logger.LogInformation("Token in ProtectedEndpoint: {Token}", token);
+
+            _logger.LogInformation("Protected endpoint accessed by user ID: {UserId}", User.Identity.Name);
+            return Ok(new { message = "You have access to this protected endpoint." });
+        }
+
+
+        [AllowAnonymous]
+        [HttpPost("SendOTP")]
+        public async Task<IActionResult> SendOTP([FromBody] OtpRequest request)
+        {
+            _logger.LogInformation("OTP request received for email: {Email}", request.Email);
+
+            var userQuery = _firestoreDb.Collection("Users").WhereEqualTo("Email", request.Email);
+            var userSnapshot = await userQuery.GetSnapshotAsync();
+            var userDoc = userSnapshot.Documents.FirstOrDefault();
+
+            if (userDoc == null)
+            {
+                _logger.LogWarning("OTP request failed for email: {Email} - User not found", request.Email);
+                return NotFound(new { message = "User not found." });
+            }
+
+            var user = userDoc.ConvertTo<User>();
+
+            user.OTP = _userService.GenerateOtp();
+            user.OTPExpiration = DateTime.UtcNow.AddHours(4); // OTP valid for 1 hour
+
+            await _firestoreDb.Collection("Users").Document(userDoc.Id).SetAsync(user);
+
+            _userService.SendOtpEmail(user);
+
+            
+            
+                _logger.LogInformation("OTP sent successfully to email: {Email}", request.Email);
+                return Ok(new { message = "OTP sent successfully." });
+            }
+
+            
+
+        [AllowAnonymous]
+        [HttpPost("VerifyOTP")]
+        public async Task<IActionResult> VerifyOTP([FromBody] VerifyOtpRequest request)
+        {
+            _logger.LogInformation("Verify OTP request received for email: {Email}", request.Email);
+
+            var userQuery = _firestoreDb.Collection("Users").WhereEqualTo("Email", request.Email);
+            var userSnapshot = await userQuery.GetSnapshotAsync();
+            var userDoc = userSnapshot.Documents.FirstOrDefault();
+
+            if (userDoc == null)
+            {
+                _logger.LogWarning("Verify OTP failed for email: {Email} - User not found", request.Email);
+                return NotFound(new { message = "User not found." });
+            }
+
+            var user = userDoc.ConvertTo<User>();
+
+            if (user.OTP == request.OTP && user.OTPExpiration >= DateTime.UtcNow)
+            {
+                user.OTP = null; // Clear OTP after verification
+                user.OTPExpiration = null;
+
+                await _firestoreDb.Collection("Users").Document(userDoc.Id).SetAsync(user);
+
+                _logger.LogInformation("Verify OTP success for email: {Email}", request.Email);
+                return Ok(new { message = "OTP verification successful." });
+            }
+
+            _logger.LogWarning("Verify OTP failed for email: {Email} - Invalid or expired OTP", request.Email);
+            return Unauthorized(new { message = "Invalid or expired OTP." });
+        }
+
+       [HttpPost("addTip/{userId}")]
+public async Task<IActionResult> AddTip(string userId, [FromBody] TipRequest tipRequest)
+{
+    try
+    {
+        // Fetch user details
+        var userDoc = await _firestoreDb.Collection("Users").Document(userId).GetSnapshotAsync();
+        if (!userDoc.Exists)
+        {
+            return NotFound(new { message = "User not found" });
+        }
+        var user = userDoc.ConvertTo<User>();  // Assuming User model has FirstName and LastName properties
+
+        // Create a new tip
+        var documentRef = _firestoreDb.Collection("Tips").Document();
+        var tip = new Tip
+        {
+            TipId = documentRef.Id,
+            TipContent = tipRequest.TipContent,
+            TipDate = DateTime.UtcNow,
+            UserId = userId,
+            FirstName = user.FirstName,  // Set from user data
+            LastName = user.LastName     // Set from user data
+        };
+
+        // Save the tip to Firestore
+        await documentRef.SetAsync(tip);
+
+        return Ok(new { message = "Tip added successfully", tipId = tip.TipId });
+    }
+    catch (Exception ex)
+    {
+        _logger.LogError(ex, "Error occurred while adding the tip");
+        return StatusCode(500, new { message = "An error occurred while adding the tip", error = ex.Message });
+    }
+}
+
+
+        [HttpGet("getTips")]
+        public async Task<IActionResult> GetTips()
+        {
+            try
+            {
+                var tipsSnapshot = await _firestoreDb.Collection("Tips").GetSnapshotAsync();
+                var tips = tipsSnapshot.Documents.Select(doc => doc.ConvertTo<Tip>()).ToList();
+
+                return Ok(tips);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error occurred while fetching tips");
+                return StatusCode(500, new { message = "An error occurred while fetching the tips", error = ex.Message });
+            }
+        }
+
+
+
+
+
+        public class LoginRequest
+        {
+            public string Email { get; set; } = string.Empty;
+            public string Password { get; set; } = string.Empty;    
+        }
+
+        public class ResetPasswordRequest
+        {
+            public string Email { get; set; } = string.Empty;
+            public string NewPassword { get; set; } = string.Empty;
+            public string ConfirmPassword { get; set; } = string.Empty;
+        }
+
+        public class SignUpRequest
+        {
+            public string FirstName { get; set; } = string.Empty;
+            public string LastName { get; set; } = string.Empty;
+            public string Email { get; set; } = string.Empty;
+            public string Password { get; set; } = string.Empty;
+            public string ConfirmPassword { get; set; } = string.Empty;
+        }
+
+        public class OtpRequest
+        {
+            public string Email { get; set; } = string.Empty;
+        }
+
+        public class VerifyOtpRequest
+        {
+            public string Email { get; set; } = string.Empty;
+            public string OTP { get; set; } = string.Empty;
+        }
+
+        public class TipRequest
+        {
+            public string TipContent { get; set; }
+        }
+
+    }
+
+}
